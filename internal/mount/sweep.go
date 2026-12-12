@@ -3,8 +3,10 @@
 package mount
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,16 +52,39 @@ type ReleasedSlot struct {
 
 func (s ReleasedSlot) Owner() ownership.Owner { return s.owner }
 
-type slotFilter func(ReleasedSlot) bool
+type slotFilter struct {
+	approved map[string][]string
+	accept   func(ReleasedSlot) bool
+}
+
+// During confirmation, revisit only the approved names. Check their current
+// types without following symlinks, just as in the discovery pass.
+func (filter slotFilter) entries(dir *os.File, path string) ([]os.DirEntry, error) {
+	if filter.approved == nil {
+		return dir.ReadDir(-1)
+	}
+	var entries []os.DirEntry
+	for _, name := range filter.approved[path] {
+		info, err := os.Lstat(filepath.Join(trustedpath.FDPath(dir), name))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, fs.FileInfoToDirEntry(info))
+	}
+	return entries, nil
+}
 
 // DiscoverReleased collects policy candidates while performing the regular TTL sweep.
 // An empty target selects all storage slots.
 func (m Manager) DiscoverReleased(roots []string, target string, ttl time.Duration, now time.Time) ([]ReleasedSlot, error) {
 	var candidates []ReleasedSlot
-	err := m.sweep(roots, target, ttl, now, time.Time{}, func(s ReleasedSlot) bool {
+	err := m.sweep(roots, target, ttl, now, time.Time{}, slotFilter{accept: func(s ReleasedSlot) bool {
 		candidates = append(candidates, s)
 		return false
-	})
+	}})
 	return candidates, err
 }
 
@@ -96,14 +121,23 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 		return nil
 	}
 	byPath := make(map[string]ReleasedSlot, len(approved))
+	names := make(map[string][]string)
 	for _, s := range approved {
+		if _, duplicate := byPath[s.path]; !duplicate {
+			parent := filepath.Dir(s.path)
+			root := filepath.Dir(parent)
+			if _, seen := names[parent]; !seen {
+				names[root] = append(names[root], filepath.Base(parent))
+			}
+			names[parent] = append(names[parent], filepath.Base(s.path))
+		}
 		byPath[s.path] = s
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 	var stageErr error
-	err := m.sweep(roots, target, 0, now, deadline, func(s ReleasedSlot) bool {
+	accept := func(s ReleasedSlot) bool {
 		a, ok := byPath[s.path]
 		if !ok || s.identity != a.identity || !sameOwner(s.owner, a.owner) || !s.at.Equal(a.at) || !os.SameFile(s.file, a.file) {
 			return false
@@ -117,7 +151,8 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 		ready, err := scaleDownReady(s, now.UTC(), generation)
 		stageErr = errors.Join(stageErr, err)
 		return ready && time.Now().Before(deadline)
-	})
+	}
+	err := m.sweep(roots, target, 0, now, deadline, slotFilter{approved: names, accept: accept})
 	return errors.Join(err, stageErr)
 }
 
@@ -125,7 +160,7 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 // namespace. A positive idleTTL also enables deletion of released slots under
 // the supplied storage roots. A failed cleanup leaves its journal for retry.
 func (m Manager) Sweep(roots []string, idleTTL time.Duration, now time.Time) error {
-	return m.sweep(roots, "", idleTTL, now, time.Time{}, nil)
+	return m.sweep(roots, "", idleTTL, now, time.Time{}, slotFilter{})
 }
 
 func (m Manager) sweep(roots []string, target string, idleTTL time.Duration, now, deadline time.Time, filter slotFilter) error {
@@ -155,19 +190,18 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 	if err != nil {
 		return nil, err
 	}
-	files, err := m.ReadDir(-1)
+	files, err := m.Readdirnames(-1)
 	if err != nil {
 		return nil, err
 	}
-	mounts, err := m.sys.mounts()
-	if err != nil {
-		return nil, err
-	}
+	staleMounts := sync.OnceValues(m.sys.mounts)
 	var result error
-	var live []record
+	var paths pathIndex
+	liveSlots := make(map[slotIdentity]bool)
 	unknown := false
-	for _, file := range files {
-		id, ok := strings.CutSuffix(file.Name(), ".json")
+	var buffer bytes.Buffer
+	for _, name := range files {
+		id, ok := strings.CutSuffix(name, ".json")
 		if !ok {
 			continue
 		}
@@ -177,16 +211,24 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 		}
 		var state record
 		if err == nil {
-			state, err = readRecord(m.journal(id))
+			state, err = m.readJournal(name, &buffer)
 		}
 		if err != nil {
 			unknown = true
-			result = errors.Join(result, fmt.Errorf("inspect %s: %w", file.Name(), err))
+			result = errors.Join(result, fmt.Errorf("inspect %s: %w", name, err))
 			continue
 		}
 		terminal := !state.ReleasedAt.IsZero()
-		if target == "" && state.Namespace == ns && (terminal ||
-			(now.Sub(info.ModTime()) >= staleAge && staleRoot(state, m.alias(id), mounts))) {
+		cleanup := target == "" && state.Namespace == ns && filter.approved == nil
+		stale := false
+		if cleanup && !terminal && now.Sub(info.ModTime()) >= staleAge && missingBundle(state) {
+			mounts, err := staleMounts()
+			if err != nil {
+				return nil, errors.Join(result, err)
+			}
+			stale = staleRoot(state, m.alias(id), mounts)
+		}
+		if cleanup && (terminal || stale) {
 			var err error
 			if terminal {
 				err = m.releaseLocked(id, state, now)
@@ -200,18 +242,7 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 		} else if state.Started && state.Namespace == ns {
 			result = errors.Join(result, m.commitOwnership(id, state))
 		}
-		live = append(live, state)
-	}
-	if unknown || len(roots) == 0 {
-		return nil, result
-	}
-	mounts, err = m.sys.mounts() // Refresh after unmounting.
-	if err != nil {
-		return nil, errors.Join(result, err)
-	}
-	var retired []string
-	liveSlots := make(map[slotIdentity]bool)
-	for _, state := range live {
+		paths = append(paths, state.Slot, state.Root)
 		if state.SlotIdentity != nil {
 			liveSlots[*state.SlotIdentity] = true
 		} else if state.Namespace == ns {
@@ -220,6 +251,15 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 			}
 		}
 	}
+	if unknown || len(roots) == 0 {
+		return nil, result
+	}
+	mounts, err := m.sys.mounts() // Refresh after unmounting.
+	if err != nil {
+		return nil, errors.Join(result, err)
+	}
+	paths = indexReferences(mounts, paths)
+	var retired []string
 	protectedRoots := make([]string, 0, len(roots)*2)
 	for _, root := range roots {
 		if filepath.IsAbs(root) {
@@ -234,21 +274,22 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 			result = errors.Join(result, fmt.Errorf("invalid storage root %q", root))
 			continue
 		}
-		paths, err := retireSlots(filepath.Clean(root), target, m.Dir, protectedRoots, live, liveSlots, mounts, ttl, now, deadline, filter)
-		retired = append(retired, paths...)
+		removed, err := retireSlots(filepath.Clean(root), target, m.Dir, protectedRoots, paths, liveSlots, mounts, ttl, now, deadline, filter)
+		retired = append(retired, removed...)
 		result = errors.Join(result, err)
 	}
 	return retired, result
 }
 
-func staleRoot(state record, alias string, mounts []entry) bool {
+func missingBundle(state record) bool {
 	bundle := state.Bundle
 	if bundle == "" {
 		bundle = filepath.Dir(state.Root)
 	}
-	if !errors.Is(realDir(bundle), os.ErrNotExist) {
-		return false
-	}
+	return errors.Is(realDir(bundle), os.ErrNotExist)
+}
+
+func staleRoot(state record, alias string, mounts []entry) bool {
 	for _, mount := range mounts {
 		if within(state.Root, mount.Target) || (state.Source != "" && within(alias, mount.Target)) {
 			return false
@@ -257,7 +298,7 @@ func staleRoot(state record, alias string, mounts []entry) bool {
 	return true
 }
 
-func retireSlots(root, target, stateDir string, protectedRoots []string, live []record, liveSlots map[slotIdentity]bool, mounts []entry, ttl time.Duration, now, deadline time.Time, filter slotFilter) ([]string, error) {
+func retireSlots(root, target, stateDir string, protectedRoots []string, paths pathIndex, liveSlots map[slotIdentity]bool, mounts []entry, ttl time.Duration, now, deadline time.Time, filter slotFilter) ([]string, error) {
 	if target != "" && filepath.Dir(filepath.Dir(target)) != root {
 		return nil, nil
 	}
@@ -269,7 +310,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, live []
 		return nil, err
 	}
 	defer rootDir.Close()
-	namespaces, err := rootDir.ReadDir(-1)
+	namespaces, err := filter.entries(rootDir, root)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +333,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, live []
 			result = errors.Join(result, err)
 			continue
 		}
-		pods, err := parentDir.ReadDir(-1)
+		pods, err := filter.entries(parentDir, parent)
 		parentDir.Close()
 		if err != nil {
 			result = errors.Join(result, err)
@@ -322,7 +363,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, live []
 			if target != "" && slot != target {
 				continue
 			}
-			if overlap(slot, stateDir) || containsStorageRoot(slot, protectedRoots) || journalReferences(live, slot) || mountReferences(mounts, slot) {
+			if overlap(slot, stateDir) || containsStorageRoot(slot, protectedRoots) || paths.overlaps(slot) || directMountReferences(mounts, slot) {
 				continue
 			}
 			if len(liveSlots) != 0 {
@@ -375,7 +416,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, live []
 			}
 			if ttl <= 0 || now.Sub(released) < ttl {
 				var owner ownership.Owner
-				if filter == nil || !readMarker(filepath.Join(slot, workloadMarker), &owner) || !owner.Valid() || owner.Namespace != namespace.Name() {
+				if filter.accept == nil || !readMarker(filepath.Join(slot, workloadMarker), &owner) || !owner.Valid() || owner.Namespace != namespace.Name() {
 					continue
 				}
 				info, err := os.Lstat(marker)
@@ -386,7 +427,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, live []
 				if err != nil || !directory.IsDir() {
 					continue
 				}
-				if !filter(ReleasedSlot{path: slot, owner: owner, at: released, file: info, identity: storageIdentity(directory)}) {
+				if !filter.accept(ReleasedSlot{path: slot, owner: owner, at: released, file: info, identity: storageIdentity(directory)}) {
 					continue
 				}
 			}
@@ -428,15 +469,6 @@ func ownedSlot(slot string) (bool, error) {
 
 func readMarker(path string, out any) bool {
 	return readStorageRecord(path, out) == nil
-}
-
-func journalReferences(live []record, slot string) bool {
-	for _, state := range live {
-		if overlap(slot, state.Slot) || overlap(slot, state.Root) {
-			return true
-		}
-	}
-	return false
 }
 
 const receiptSuffix = ".receipt"

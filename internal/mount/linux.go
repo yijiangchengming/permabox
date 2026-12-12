@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,27 +79,79 @@ func readMounts(r io.Reader) ([]entry, error) {
 	return mounts, s.Err()
 }
 
+// A sweep checks many slots against the same journal and overlay paths.
+// Store clean absolute paths so a prefix search respects component boundaries.
+type pathIndex []string
+
+func (paths pathIndex) overlaps(slot string) bool {
+	if len(paths) == 0 || slot == "/" {
+		return len(paths) != 0
+	}
+	prefix := slot + "/"
+	i, _ := slices.BinarySearch(paths, prefix)
+	if i < len(paths) && strings.HasPrefix(paths[i], prefix) {
+		return true
+	}
+	for path := slot; ; path = filepath.Dir(path) {
+		if _, found := slices.BinarySearch(paths, path); found {
+			return true
+		}
+		if path == "/" || path == "." {
+			return false
+		}
+	}
+}
+
+func indexReferences(mounts []entry, paths pathIndex) pathIndex {
+	for _, mount := range mounts {
+		paths = mount.appendLayers(paths)
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
+func (mount entry) appendLayers(paths []string) []string {
+	if mount.Kind != "overlay" {
+		return paths
+	}
+	options := mount.RawOptions
+	if options == "" {
+		options = mount.Options
+	}
+	for _, option := range strings.Split(options, ",") {
+		name, value, _ := strings.Cut(option, "=")
+		switch name {
+		case "lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir":
+			for _, path := range layerPaths(name, value) {
+				if filepath.IsAbs(path) {
+					paths = append(paths, filepath.Clean(path))
+				}
+			}
+		}
+	}
+	return paths
+}
+
 func mountReferences(mounts []entry, slot string) bool {
+	if directMountReferences(mounts, slot) {
+		return true
+	}
+	var layers []string
+	for _, mount := range mounts {
+		layers = mount.appendLayers(layers[:0])
+		for _, path := range layers {
+			if overlap(slot, path) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func directMountReferences(mounts []entry, slot string) bool {
 	for _, mount := range mounts {
 		if within(slot, mount.Target) || within(slot, mount.Source) {
 			return true
-		}
-		if mount.Kind == "overlay" {
-			options := mount.RawOptions
-			if options == "" {
-				options = mount.Options
-			}
-			for _, option := range strings.Split(options, ",") {
-				name, value, _ := strings.Cut(option, "=")
-				switch name {
-				case "lowerdir", "lowerdir+", "datadir+", "upperdir", "workdir":
-					for _, path := range layerPaths(name, value) {
-						if filepath.IsAbs(path) && overlap(slot, path) {
-							return true
-						}
-					}
-				}
-			}
 		}
 	}
 	// A bind mount can refer to the slot without naming it as its source.
