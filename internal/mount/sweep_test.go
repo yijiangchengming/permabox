@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -15,6 +16,65 @@ import (
 
 	"github.com/yijiangchengming/permabox/internal/ownership"
 )
+
+func TestReferenceIndexMatchesOverlap(t *testing.T) {
+	for _, paths := range []pathIndex{
+		nil, {"/"}, {"/store/ns"}, {"/store/ns/pod-10", "/store/ns/pod-1/upper"},
+	} {
+		mounts := []entry{{Kind: "overlay", RawOptions: `lowerdir=/base:/layers/a\072b,upperdir=/other/../data/upper`}}
+		index := indexReferences(mounts, slices.Clone(paths))
+		for _, slot := range []string{"/", "/store/ns/pod", "/store/ns/pod-1", "/store/ns/pod-10/work", "/layers/a:b", "/data", "/unused"} {
+			want := mountReferences(mounts, slot)
+			for _, path := range paths {
+				want = want || overlap(slot, path)
+			}
+			if index.overlaps(slot) != want {
+				t.Errorf("index %v, slot %s: want overlap %v", index, slot, want)
+			}
+		}
+	}
+}
+
+type countingSystem struct {
+	*fakeSystem
+	reads int
+}
+
+func (sys *countingSystem) mounts() ([]entry, error) {
+	sys.reads++
+	return sys.fakeSystem.mounts()
+}
+
+func TestApprovalRechecksMountsAndSkipsUnrelatedSlots(t *testing.T) {
+	m, sys, _, slot := fixture(t)
+	counter := &countingSystem{fakeSystem: sys}
+	m.sys = counter
+	roots := []string{filepath.Dir(filepath.Dir(slot))}
+	now := time.Now()
+	prepareReleasedSlot(t, slot, now)
+	owner := ownership.Owner{Namespace: "namespace", Kind: "StatefulSet", Name: "app", UID: "uid"}
+	if err := writeRecord(filepath.Join(slot, workloadMarker), owner); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := m.DiscoverReleased(roots, "", 0, now)
+	if err != nil || len(approved) != 1 || counter.reads != 1 {
+		t.Fatalf("discovery: %d candidates, %d mount reads, %v", len(approved), counter.reads, err)
+	}
+	// An orphan receipt created during policy evaluation belongs to the next full sweep.
+	receipt := filepath.Join(filepath.Dir(slot), retiredPrefix+"other"+receiptSuffix)
+	if err := writeRecord(receipt, retirementReceipt{Inode: 1}); err != nil {
+		t.Fatal(err)
+	}
+	sys.table = append(sys.table, entry{Kind: "overlay", Options: "upperdir=" + filepath.Join(slot, "upper")})
+	if err := m.RetireReleased(roots, "", now, approved); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{slot, receipt} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestSweepWorkloadProtectsReusedAndUntrackedSlots(t *testing.T) {
 	m, _, root, slot := fixture(t)

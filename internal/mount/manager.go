@@ -3,9 +3,11 @@
 package mount
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -221,37 +223,38 @@ func (m Manager) prepare(id, root, bundle, configRoot, slot, container string, o
 			return false, errors.New("previous delete still needs cleanup")
 		}
 	}
-	journals, err := lock.ReadDir(-1)
+	journals, err := lock.Readdirnames(-1)
 	if err != nil {
 		return false, err
 	}
-	for _, file := range journals {
-		if file.Name() == id+".json" || !strings.HasSuffix(file.Name(), ".json") {
+	var buffer bytes.Buffer
+	for _, name := range journals {
+		if name == id+".json" || !strings.HasSuffix(name, ".json") {
 			continue
 		}
-		other, err := readRecord(filepath.Join(trustedpath.FDPath(lock.File), file.Name()))
+		other, err := lock.readJournal(name, &buffer)
 		if err != nil {
 			return false, err
 		}
 		if other.Slot == slot || (other.Namespace == ns && (other.Root == root ||
 			(source != "" && (other.Source == source || other.Root == source)) || other.Source == root)) {
-			return false, fmt.Errorf("rootfs or storage slot already in use by %s", file.Name())
+			return false, fmt.Errorf("rootfs or storage slot already in use by %s", name)
 		}
 		if other.SlotIdentity != nil {
 			if *other.SlotIdentity == identity {
-				return false, fmt.Errorf("storage slot already in use through a different path by %s", file.Name())
+				return false, fmt.Errorf("storage slot already in use through a different path by %s", name)
 			}
 			continue
 		}
 		if other.Namespace != ns {
-			return false, fmt.Errorf("cannot verify the storage identity of legacy journal %s from a different mount namespace", file.Name())
+			return false, fmt.Errorf("cannot verify the storage identity of legacy journal %s from a different mount namespace", name)
 		}
 		otherSlot, err := os.Stat(other.Slot)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false, fmt.Errorf("inspect storage slot for %s: %w", file.Name(), err)
+			return false, fmt.Errorf("inspect storage slot for %s: %w", name, err)
 		}
 		if err == nil && os.SameFile(slotInfo, otherSlot) {
-			return false, fmt.Errorf("storage slot already in use through a different path by %s", file.Name())
+			return false, fmt.Errorf("storage slot already in use through a different path by %s", name)
 		}
 	}
 	if retry {
@@ -928,11 +931,37 @@ func overlap(a, b string) bool {
 	return a == b || a == "/" || b == "/" || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
 }
 
+// Reuse the read buffer across a locked scan, but decode into a fresh record
+// so omitted fields in older journals never inherit a previous entry's values.
+func (m lockedManager) readJournal(name string, buffer *bytes.Buffer) (record, error) {
+	file, err := trustedpath.OpenRegularAt(m.File, name, syscall.O_RDONLY)
+	if err != nil {
+		return record{}, err
+	}
+	defer file.Close()
+	buffer.Reset()
+	if _, err := buffer.ReadFrom(io.LimitReader(file, maxMountRecordSize+1)); err != nil {
+		return record{}, err
+	}
+	if buffer.Len() > maxMountRecordSize {
+		return record{}, fmt.Errorf("record file %s exceeds %d bytes", name, maxMountRecordSize)
+	}
+	var out record
+	if err := json.Unmarshal(buffer.Bytes(), &out); err != nil {
+		return out, fmt.Errorf("decode %s: %w", name, err)
+	}
+	return validateRecord(name, out)
+}
+
 func readRecord(path string) (record, error) {
 	var out record
 	if err := readRecordFile(path, maxMountRecordSize, &out); err != nil {
 		return out, err
 	}
+	return validateRecord(path, out)
+}
+
+func validateRecord(path string, out record) (record, error) {
 	if out.Namespace == "" || !filepath.IsAbs(out.Root) || !filepath.IsAbs(out.Slot) ||
 		filepath.Clean(out.Root) != out.Root || filepath.Clean(out.Slot) != out.Slot {
 		return out, fmt.Errorf("incomplete persistence record %s", path)
