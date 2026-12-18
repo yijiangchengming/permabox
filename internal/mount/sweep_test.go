@@ -323,6 +323,61 @@ func TestRecoverConfirmedUseAfterReboot(t *testing.T) {
 	}
 }
 
+func TestScaleDownGraceRequiresSameDirectoryAndReleaseMarker(t *testing.T) {
+	for _, scenario := range []string{"replaced marker", "replaced directory", "legacy approval"} {
+		t.Run(scenario, func(t *testing.T) {
+			m, _, _, slot := fixture(t)
+			roots := []string{filepath.Dir(filepath.Dir(slot))}
+			now := time.Now().UTC()
+			prepareReleasedSlot(t, slot, now)
+			owner := ownership.Owner{Namespace: "namespace", Kind: "StatefulSet", Name: "app", UID: "original"}
+			if err := writeRecord(filepath.Join(slot, workloadMarker), owner); err != nil {
+				t.Fatal(err)
+			}
+			approve := func(at time.Time) {
+				t.Helper()
+				got, err := m.DiscoverReleased(roots, "", 0, at)
+				if err != nil || len(got) != 1 {
+					t.Fatalf("discover: %v, %v", got, err)
+				}
+				if err := m.StageScaledDownBefore(roots, "", at, got, 1, time.Now().Add(time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			approve(now)
+			switch scenario {
+			case "replaced marker":
+				if err := writeRecord(filepath.Join(slot, releasedMarker), now); err != nil {
+					t.Fatal(err)
+				}
+			case "replaced directory":
+				old := slot + "-old"
+				if err := os.Rename(slot, old); err != nil {
+					t.Fatal(err)
+				}
+				prepareReleasedSlot(t, slot, now)
+				for _, name := range []string{workloadMarker, releasedMarker, scaleDownMarker} {
+					if err := os.Rename(filepath.Join(old, name), filepath.Join(slot, name)); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "legacy approval":
+				legacy := map[string]any{"released": now, "since": now, "generation": 1}
+				if err := writeRecord(filepath.Join(slot, scaleDownMarker), legacy); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restarted := now.Add(scaleDownGrace)
+			approve(restarted)
+			check(t, filepath.Join(slot, "upper"), "payload", "keep")
+			approve(restarted.Add(scaleDownGrace - time.Second))
+			check(t, filepath.Join(slot, "upper"), "payload", "keep")
+			approve(restarted.Add(scaleDownGrace))
+			assertMissing(t, slot)
+		})
+	}
+}
+
 func TestScaleDownGraceProtectsReuse(t *testing.T) {
 	m, _, root, slot := fixture(t)
 	roots := []string{filepath.Dir(filepath.Dir(slot))}
@@ -706,6 +761,55 @@ func TestSweepPreservesUnsafeOrphanReceipt(t *testing.T) {
 	}
 	if _, err := os.Stat(receipt); err != nil {
 		t.Fatalf("orphan receipt changed: %v", err)
+	}
+}
+
+func TestDiscoverReleasedDeduplicatesStorageRoots(t *testing.T) {
+	m, _, _, slot := fixture(t)
+	root := filepath.Dir(filepath.Dir(slot))
+	roots := []string{root, root + "/", root}
+	now := time.Now()
+	prepareReleasedSlot(t, slot, now)
+	owner := ownership.Owner{Namespace: "namespace", Kind: "StatefulSet", Name: "app", UID: "app-uid"}
+	if err := writeRecord(filepath.Join(slot, workloadMarker), owner); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := m.DiscoverReleased(roots, "", 0, now)
+	if err != nil || len(candidates) != 1 || candidates[0].path != slot {
+		t.Fatalf("expected one candidate for %s, got %d: %v", slot, len(candidates), err)
+	}
+}
+
+func TestRetireApprovedAcrossNestedStorageRoots(t *testing.T) {
+	for _, order := range []string{"inner-first", "outer-first"} {
+		t.Run(order, func(t *testing.T) {
+			m, _, _, slot := fixture(t)
+			inner := filepath.Dir(slot)
+			outer := filepath.Dir(inner)
+			roots := []string{inner, outer}
+			if order == "outer-first" {
+				slices.Reverse(roots)
+			}
+			owner := ownership.Owner{Namespace: filepath.Base(inner), Kind: "StatefulSet", Name: "app", UID: "app-uid"}
+			slots := []string{filepath.Join(outer, owner.Namespace, "app-0"), filepath.Join(inner, owner.Namespace, "app-1")}
+			now := time.Now()
+			for _, path := range slots {
+				prepareReleasedSlot(t, path, now)
+				if err := writeRecord(filepath.Join(path, workloadMarker), owner); err != nil {
+					t.Fatal(err)
+				}
+			}
+			approved, err := m.DiscoverReleased(roots, "", 0, now)
+			if err != nil || len(approved) != len(slots) {
+				t.Fatalf("discovered %d slots, want %d: %v", len(approved), len(slots), err)
+			}
+			if err := m.RetireReleased(roots, "", now, approved); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range slots {
+				assertMissing(t, path)
+			}
+		})
 	}
 }
 

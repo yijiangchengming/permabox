@@ -53,19 +53,25 @@ type ReleasedSlot struct {
 func (s ReleasedSlot) Owner() ownership.Owner { return s.owner }
 
 type slotFilter struct {
-	approved map[string][]string
-	accept   func(ReleasedSlot) bool
+	// A nested storage root can also be a namespace under another root.
+	namespaces approvedNames
+	pods       approvedNames
+	accept     func(ReleasedSlot) bool
 }
+
+type approvedNames map[string][]string
 
 // During confirmation, revisit only the approved names. Check their current
 // types without following symlinks, just as in the discovery pass.
-func (filter slotFilter) entries(dir *os.File, path string) ([]os.DirEntry, error) {
-	if filter.approved == nil {
+func (names approvedNames) entries(dir *os.File, path string) ([]os.DirEntry, error) {
+	if names == nil {
 		return dir.ReadDir(-1)
 	}
-	var entries []os.DirEntry
-	for _, name := range filter.approved[path] {
-		info, err := os.Lstat(filepath.Join(trustedpath.FDPath(dir), name))
+	children := names[path]
+	entries := make([]os.DirEntry, 0, len(children))
+	parent := trustedpath.FDPath(dir)
+	for _, name := range children {
+		info, err := os.Lstat(filepath.Join(parent, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -102,18 +108,26 @@ func (m Manager) StageScaledDownBefore(roots []string, target string, now time.T
 }
 
 type scaleDown struct {
-	Released   time.Time `json:"released"`
-	Since      time.Time `json:"since"`
-	Generation int64     `json:"generation"`
+	Released   time.Time    `json:"released"`
+	Since      time.Time    `json:"since"`
+	Generation int64        `json:"generation"`
+	Directory  slotIdentity `json:"directory"`
+	Marker     slotIdentity `json:"marker"`
 }
 
 func scaleDownReady(slot ReleasedSlot, now time.Time, generation int64) (bool, error) {
 	path := filepath.Join(slot.path, scaleDownMarker)
+	marker := storageIdentity(slot.file)
 	var pending scaleDown
-	if readMarker(path, &pending) && pending.Generation == generation && pending.Released.Equal(slot.at) && !pending.Since.IsZero() && !now.Before(pending.Since) {
+	if readMarker(path, &pending) && pending.Generation == generation && pending.Released.Equal(slot.at) &&
+		pending.Directory == slot.identity && pending.Marker == marker &&
+		!pending.Since.IsZero() && !now.Before(pending.Since) {
 		return now.Sub(pending.Since) >= scaleDownGrace, nil
 	}
-	return false, writeRecord(path, scaleDown{Released: slot.at, Since: now, Generation: generation})
+	return false, writeRecord(path, scaleDown{
+		Released: slot.at, Since: now, Generation: generation,
+		Directory: slot.identity, Marker: marker,
+	})
 }
 
 func (m Manager) retireApproved(roots []string, target string, now time.Time, approved []ReleasedSlot, generation int64, deadline time.Time) error {
@@ -121,15 +135,15 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 		return nil
 	}
 	byPath := make(map[string]ReleasedSlot, len(approved))
-	names := make(map[string][]string)
+	filter := slotFilter{namespaces: make(approvedNames), pods: make(approvedNames)}
 	for _, s := range approved {
 		if _, duplicate := byPath[s.path]; !duplicate {
 			parent := filepath.Dir(s.path)
 			root := filepath.Dir(parent)
-			if _, seen := names[parent]; !seen {
-				names[root] = append(names[root], filepath.Base(parent))
+			if _, seen := filter.pods[parent]; !seen {
+				filter.namespaces[root] = append(filter.namespaces[root], filepath.Base(parent))
 			}
-			names[parent] = append(names[parent], filepath.Base(s.path))
+			filter.pods[parent] = append(filter.pods[parent], filepath.Base(s.path))
 		}
 		byPath[s.path] = s
 	}
@@ -137,7 +151,7 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 		now = time.Now()
 	}
 	var stageErr error
-	accept := func(s ReleasedSlot) bool {
+	filter.accept = func(s ReleasedSlot) bool {
 		a, ok := byPath[s.path]
 		if !ok || s.identity != a.identity || !sameOwner(s.owner, a.owner) || !s.at.Equal(a.at) || !os.SameFile(s.file, a.file) {
 			return false
@@ -152,7 +166,7 @@ func (m Manager) retireApproved(roots []string, target string, now time.Time, ap
 		stageErr = errors.Join(stageErr, err)
 		return ready && time.Now().Before(deadline)
 	}
-	err := m.sweep(roots, target, 0, now, deadline, slotFilter{approved: names, accept: accept})
+	err := m.sweep(roots, target, 0, now, deadline, filter)
 	return errors.Join(err, stageErr)
 }
 
@@ -219,7 +233,7 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 			continue
 		}
 		terminal := !state.ReleasedAt.IsZero()
-		cleanup := target == "" && state.Namespace == ns && filter.approved == nil
+		cleanup := target == "" && state.Namespace == ns && filter.namespaces == nil
 		stale := false
 		if cleanup && !terminal && now.Sub(info.ModTime()) >= staleAge && missingBundle(state) {
 			mounts, err := staleMounts()
@@ -269,12 +283,18 @@ func (m lockedManager) sweepLocked(roots []string, target string, ttl time.Durat
 			}
 		}
 	}
-	for _, root := range roots {
-		if !filepath.IsAbs(root) || filepath.Clean(root) == "/" {
-			result = errors.Join(result, fmt.Errorf("invalid storage root %q", root))
+	seen := make(map[string]bool, len(roots))
+	for _, configured := range roots {
+		root := filepath.Clean(configured)
+		if !filepath.IsAbs(root) || root == "/" {
+			result = errors.Join(result, fmt.Errorf("invalid storage root %q", configured))
 			continue
 		}
-		removed, err := retireSlots(filepath.Clean(root), target, m.Dir, protectedRoots, paths, liveSlots, mounts, ttl, now, deadline, filter)
+		if seen[root] || (filter.namespaces != nil && len(filter.namespaces[root]) == 0) {
+			continue
+		}
+		seen[root] = true
+		removed, err := retireSlots(root, target, m.Dir, protectedRoots, paths, liveSlots, mounts, ttl, now, deadline, filter)
 		retired = append(retired, removed...)
 		result = errors.Join(result, err)
 	}
@@ -310,7 +330,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, paths p
 		return nil, err
 	}
 	defer rootDir.Close()
-	namespaces, err := filter.entries(rootDir, root)
+	namespaces, err := filter.namespaces.entries(rootDir, root)
 	if err != nil {
 		return nil, err
 	}
@@ -333,7 +353,7 @@ func retireSlots(root, target, stateDir string, protectedRoots []string, paths p
 			result = errors.Join(result, err)
 			continue
 		}
-		pods, err := filter.entries(parentDir, parent)
+		pods, err := filter.pods.entries(parentDir, parent)
 		parentDir.Close()
 		if err != nil {
 			result = errors.Join(result, err)
